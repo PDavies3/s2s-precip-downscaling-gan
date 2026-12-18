@@ -5,16 +5,17 @@ import warnings
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from torch.utils.data.dataloader import default_collate
 from tqdm import tqdm
 
 from models import get_models
+from models.common import upsample_coarse
 from utils.config_loader import load_config
 from utils.folder_dataset import ConfigurableDownscalingDataset
 from utils.losses import LOSS_REGISTRY, build_extra_losses
-from utils.normalisation import denormalize
+from utils.metrics import PrecipMetrics, composite_score, format_summary
+from utils.normalisation import DEFAULT_MAX_MM, denormalize, target_max_mm, target_to_mm
 from utils.regions import resolve_region
 from utils.visualization import plot_prediction_vs_target
 
@@ -65,14 +66,16 @@ def get_dry_run_batch(batch_size, dynamic_channels, static_channels, coarse_shap
     return dynamics, statics, real_rain
 
 
+def _conditional_input(dynamics, statics, rain):
+    """Discriminator input for EVERY variant: aligned upsampled coarse inputs +
+    static context + the rain field -- so it judges placement given the inputs."""
+    coarse_interp = upsample_coarse(dynamics, rain.shape[-2:])
+    return torch.cat([coarse_interp, statics, rain], dim=1)
+
+
 def _discriminator_inputs(variant, dynamics, statics, real_rain, fake_rain):
-    if variant in (1, 3):
-        return real_rain, fake_rain
-    coarse_interp = F.interpolate(dynamics, size=real_rain.shape[-2:], mode="bilinear", align_corners=False)
-    cond_context = torch.cat([coarse_interp, statics], dim=1)
-    d_real_input = torch.cat([cond_context, real_rain], dim=1)
-    d_fake_input = torch.cat([cond_context, fake_rain], dim=1)
-    return d_real_input, d_fake_input
+    return (_conditional_input(dynamics, statics, real_rain),
+            _conditional_input(dynamics, statics, fake_rain))
 
 
 def discriminator_step(netD, netG, optimizer_D, variant, dynamics, statics, real_rain):
@@ -99,12 +102,7 @@ def generator_step(netG, netD, optimizer_G, variant, dynamics, statics, real_rai
     loss_G_pixel = CRITERION_PIXEL(fake_rain, real_rain)
 
     if use_adversarial:
-        if variant in (1, 3):
-            d_g_input = fake_rain
-        else:
-            coarse_interp = F.interpolate(dynamics, size=real_rain.shape[-2:], mode="bilinear", align_corners=False)
-            d_g_input = torch.cat([coarse_interp, statics, fake_rain], dim=1)
-        logits_g = netD(d_g_input)
+        logits_g = netD(_conditional_input(dynamics, statics, fake_rain))
         loss_G_adv = CRITERION_GAN(logits_g, torch.ones_like(logits_g))
     else:
         loss_G_adv = torch.tensor(0.0, device=fake_rain.device)
@@ -122,22 +120,46 @@ def generator_step(netG, netD, optimizer_G, variant, dynamics, statics, real_rai
             **extra_values}
 
 
+def era5_tp_baseline_mm(dynamics, dataset, fine_hw):
+    """ERA5 tp (the coarse input channel) in mm/day, bilinearly upsampled onto the
+    fine grid (aligned) -- the no-skill-added baseline downscaling must beat.
+    Returns a numpy [B, H, W] array, or None if the config has no 'tp' input."""
+    tp_idx = dataset.channel_index("tp")
+    if tp_idx is None:
+        return None
+    tp_norm = dataset.inputs_spec[[s["name"] for s in dataset.inputs_spec].index("tp")]["normalisation"]
+    tp_fine = upsample_coarse(dynamics[:, tp_idx:tp_idx + 1].float().cpu(), fine_hw)[:, 0].numpy()
+    return np.clip(denormalize(tp_fine, tp_norm), 0.0, None)
+
+
 @torch.no_grad()
-def validate(netG, val_loader, device, target_norm_config):
+def validate(netG, val_loader, device, val_dataset):
+    """All metrics in mm/day: predictions and targets go through target_to_mm (clamp in
+    normalized space, undo z-score, expm1 out of log space, clip >= 0). Returns
+    {'model': summary, 'zero': summary, 'era5': summary} (see utils/metrics.py)."""
+    target_norm = val_dataset.target_spec["normalisation"]
+    max_mm = target_max_mm(val_dataset.target_spec)
     netG.eval()
-    total_mae_mm = 0.0
-    n_batches = 0
+    acc = {"model": PrecipMetrics(), "zero": PrecipMetrics(), "era5": PrecipMetrics()}
     for batch in val_loader:
         dynamics = batch["dynamic_input"].to(device, non_blocking=True)
         statics = batch["static_input"].to(device, non_blocking=True)
-        real_rain = batch["target"].to(device, non_blocking=True)
         fake_rain = netG(dynamics, statics)
-        real_mm = denormalize(real_rain.cpu().numpy(), target_norm_config)
-        fake_mm = denormalize(fake_rain.cpu().numpy(), target_norm_config)
-        total_mae_mm += np.abs(fake_mm - real_mm).mean()
-        n_batches += 1
+        real_mm = target_to_mm(batch["target"][:, 0], target_norm, max_mm)
+        fake_mm = target_to_mm(fake_rain[:, 0], target_norm, max_mm)
+        acc["model"].update(fake_mm, real_mm)
+        acc["zero"].update(np.zeros_like(real_mm), real_mm)
+        era5_mm = era5_tp_baseline_mm(batch["dynamic_input"], val_dataset, real_mm.shape[-2:])
+        if era5_mm is not None:
+            acc["era5"].update(era5_mm, real_mm)
     netG.train()
-    return {"mae_mm": float(total_mae_mm / max(n_batches, 1))}
+    return {k: (v.summary() if v.n_pix else None) for k, v in acc.items()}
+
+
+def _selection_score(val_metrics, select_metric):
+    if select_metric == "mae" or val_metrics["era5"] is None:
+        return val_metrics["model"]["mae"]
+    return composite_score(val_metrics["model"], val_metrics["era5"])
 
 
 def _save_checkpoint(path, netG, netD, variant, epoch, extra=None):
@@ -164,7 +186,8 @@ def train(args):
         netG, netD = get_models(args.variant, dynamic_channels, static_channels, device)
         optimizer_G = torch.optim.Adam(netG.parameters(), lr=args.lr, betas=(0.5, 0.999))
         optimizer_D = torch.optim.Adam(netD.parameters(), lr=args.lr, betas=(0.5, 0.999))
-        extra_losses = build_extra_losses(args.losses, args)
+        dry_norm = {"type": "log1p", "stats": {"log1p_mean": 0.5858, "log1p_std": 1.0429}}
+        extra_losses = build_extra_losses(args.losses, args, dry_norm, DEFAULT_MAX_MM)
 
         for epoch in range(args.epochs):
             use_adversarial = epoch >= args.warmup_epochs
@@ -192,7 +215,16 @@ def train(args):
         print(f">> Dry run complete. Checkpoint saved to {ckpt_path}")
         return
 
-    _, _, train_loader = get_config_dataloader(args.config, args.batch_size, region_override=args.region)
+    train_config, train_dataset, train_loader = get_config_dataloader(
+        args.config, args.batch_size, region_override=args.region)
+    target_norm = train_dataset.target_spec["normalisation"]
+    max_mm = target_max_mm(train_dataset.target_spec)
+    # Saved into every checkpoint, so inference can verify it denormalizes with the
+    # SAME stats the model was trained with.
+    norm_record = {"target_normalisation": target_norm, "target_max_mm": max_mm,
+                   "inputs": [{"name": s["name"], "normalisation": s["normalisation"]}
+                              for s in train_dataset.inputs_spec],
+                   "additional_data": list(train_dataset.additional_data)}
 
     probe_batch = next(iter(train_loader))
     dynamic_channels = probe_batch["dynamic_input"].shape[1]
@@ -218,11 +250,12 @@ def train(args):
 
     best_score = float("inf")
     best_epoch = None
+    epochs_since_best = 0
     last_plotted_epoch = None
     best_path = os.path.join(args.checkpoint_dir, f"variant{args.variant}_best.pt")
     plot_dir = args.plot_dir or os.path.join(args.checkpoint_dir, "plots")
     plot_sample_idx = _find_sample_index_for_region(val_dataset, args.plot_region) if val_loader is not None else None
-    extra_losses = build_extra_losses(args.losses, args)
+    extra_losses = build_extra_losses(args.losses, args, target_norm, max_mm)
 
     for epoch in range(args.epochs):
         use_adversarial = epoch >= args.warmup_epochs
@@ -270,15 +303,26 @@ def train(args):
               f"Loss_G_pixel: {sum_loss_G_pixel/n:.4f}{extra_str}")
 
         if val_loader is not None:
-            val_metrics = validate(netG, val_loader, device, val_dataset.target_spec["normalisation"])
-            print(f"           Val_MAE_mm: {val_metrics['mae_mm']:.4f}")
+            val_metrics = validate(netG, val_loader, device, val_dataset)
+            score = _selection_score(val_metrics, args.select_metric)
+            print("           " + format_summary("model", val_metrics["model"]))
+            if epoch == 0:   # baselines don't change -- print once for reference
+                for name in ("zero", "era5"):
+                    if val_metrics[name] is not None:
+                        print("           " + format_summary(name, val_metrics[name]))
+            print(f"           Val score ({args.select_metric}, lower=better): {score:.4f}")
 
-            if val_metrics["mae_mm"] < best_score:
-                best_score = val_metrics["mae_mm"]
+            if score < best_score:
+                best_score = score
                 best_epoch = epoch + 1
+                epochs_since_best = 0
                 _save_checkpoint(best_path, netG, netD, args.variant, epoch + 1,
-                                  extra={"val_mae_mm": val_metrics["mae_mm"]})
-                print(f"           >> New best (val_mae_mm={best_score:.4f}). Saved to {best_path}")
+                                  extra={"val_mae_mm": val_metrics["model"]["mae"],
+                                         "val_score": score, "select_metric": args.select_metric,
+                                         "val_metrics": val_metrics, **norm_record})
+                print(f"           >> New best (score={best_score:.4f}). Saved to {best_path}")
+            else:
+                epochs_since_best += 1
 
             if args.plot_every > 0 and (epoch + 1) % args.plot_every == 0:
                 if best_epoch is None:
@@ -297,8 +341,8 @@ def train(args):
                     with torch.no_grad():
                         pred = plot_netG(plot_batch["dynamic_input"].to(device),
                                           plot_batch["static_input"].to(device))
-                    pred_mm = denormalize(pred[0, 0].cpu().numpy(), target_norm)
-                    target_mm = denormalize(plot_batch["target"][0, 0].numpy(), target_norm)
+                    pred_mm = target_to_mm(pred[0, 0], target_norm, max_mm)
+                    target_mm = target_to_mm(plot_batch["target"][0, 0], target_norm, max_mm)
                     lat = plot_batch["lat"][0].numpy()
                     lon = plot_batch["lon"][0].numpy()
 
@@ -313,8 +357,13 @@ def train(args):
 
         if not args.save_best_only and ((epoch + 1) % args.checkpoint_every == 0 or epoch == args.epochs - 1):
             ckpt_path = os.path.join(args.checkpoint_dir, f"variant{args.variant}_epoch{epoch+1}.pt")
-            _save_checkpoint(ckpt_path, netG, netD, args.variant, epoch + 1)
+            _save_checkpoint(ckpt_path, netG, netD, args.variant, epoch + 1, extra=norm_record)
             print(f">> Checkpoint saved to {ckpt_path}")
+
+        if val_loader is not None and args.patience > 0 and epochs_since_best >= args.patience:
+            print(f">> Early stopping: no validation improvement for {args.patience} epochs "
+                  f"(best epoch {best_epoch}, score {best_score:.4f}).")
+            break
 
 
 def main():
@@ -336,20 +385,27 @@ def main():
     parser.add_argument("--rain_weight_loss_weight", type=float, default=1.0,
                          help="Weight for the 'rain_weighted' loss term (only used if it's in --losses)")
     parser.add_argument("--rain_weight_factor", type=float, default=5.0,
-                         help="Extra multiplier applied to pixels above --rain_weight_threshold, "
+                         help="Extra multiplier applied to pixels above --rain_threshold_mm, "
                               "for the 'rain_weighted' loss term")
-    parser.add_argument("--rain_weight_threshold", type=float, default=0.0,
-                         help="Normalized-space threshold above which a pixel counts as 'rain' "
-                              "for the 'rain_weighted' loss term (target values live in z-scored "
-                              "log1p space, not raw mm -- 0.0 means 'above the training-set average', "
-                              "not 'any nonzero rain'; tune to your target's normalisation stats if you "
-                              "want a different cutoff)")
+    parser.add_argument("--rain_threshold_mm", type=float, default=1.0,
+                         help="Rain/no-rain threshold in mm/day for the 'rain_weighted' and 'wet_dry' "
+                              "loss terms (converted to the target's normalized space internally)")
+    parser.add_argument("--wet_dry_loss_weight", type=float, default=1.0,
+                         help="Weight for the 'wet_dry' (rain occurrence / placement) loss term")
+    parser.add_argument("--mass_loss_weight", type=float, default=1.0,
+                         help="Weight for the 'mass' (patch-mean mm/day amount) loss term")
     parser.add_argument("--gradient_loss_weight", type=float, default=1.0,
                          help="Weight for the 'gradient' (spatial-structure) loss term (only used if it's in --losses)")
     parser.add_argument("--ssim_loss_weight", type=float, default=1.0,
                          help="Weight for the 'ssim' (1-SSIM structural) loss term (only used if it's in --losses)")
     parser.add_argument("--ssim_c1", type=float, default=0.01 ** 2, help="SSIM stabilizing constant C1")
     parser.add_argument("--ssim_c2", type=float, default=0.03 ** 2, help="SSIM stabilizing constant C2")
+    parser.add_argument("--select_metric", type=str, default="composite", choices=["composite", "mae"],
+                         help="Validation score for picking the best checkpoint. 'composite' = "
+                              "MAE/MAE_era5 + |relative bias| + (1-FSS@1mm) + (1-FSS@10mm) -- balances "
+                              "amount and placement; 'mae' alone favours smooth, dry predictions.")
+    parser.add_argument("--patience", type=int, default=15,
+                         help="Stop after this many epochs without validation improvement (0 = never)")
     parser.add_argument("--checkpoint_dir", type=str, default="./checkpoints")
     parser.add_argument("--checkpoint_every", type=int, default=5)
     parser.add_argument("--save_best_only", action="store_true",

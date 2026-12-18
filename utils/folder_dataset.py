@@ -42,30 +42,40 @@ def _crop_region(da, region):
     return cropped
 
 
-def _resample_to_shape(da, region, shape):
-    n_lat, n_lon = shape
+def _to_ascending(da):
+    """Sort to ascending latitude/longitude (row 0 = SOUTH, col 0 = WEST).
 
-    lat_vals = da["latitude"].values
-    lon_vals = da["longitude"].values
+    Real archives disagree: ERA5 stores latitude N->S, IMERG and the static
+    files S->N. Keeping each file's own order (as earlier versions did) made
+    the coarse inputs N-S FLIPPED relative to the target -- on real JJA 2021
+    patches corr(ERA5 tp, IMERG) was 0.07 as loaded vs 0.49 once flipped.
+    Every field now goes through this, so all arrays share one orientation."""
+    for dim in ("latitude", "longitude"):
+        vals = da[dim].values
+        if vals.size > 1 and vals[0] > vals[-1]:
+            da = da.isel({dim: slice(None, None, -1)})
+    return da
 
-    target_lat = (np.linspace(region["lat_max"], region["lat_min"], n_lat)
-                  if lat_vals[0] > lat_vals[-1]
-                  else np.linspace(region["lat_min"], region["lat_max"], n_lat))
-    target_lon = (np.linspace(region["lon_max"], region["lon_min"], n_lon)
-                  if lon_vals[0] > lon_vals[-1]
-                  else np.linspace(region["lon_min"], region["lon_max"], n_lon))
 
-    resampled = da.interp(latitude=target_lat, longitude=target_lon, method="linear")
+def _interp_to_points(da, lat_points, lon_points):
+    resampled = da.interp(latitude=lat_points, longitude=lon_points, method="linear")
     if np.any(np.isnan(resampled.values)):
+        lat_vals, lon_vals = da["latitude"].values, da["longitude"].values
         raise ValueError(
-            f"Resampling to shape={shape} over region={region} produced NaN "
-            f"values -- the target grid likely extends slightly beyond the "
-            f"source file's actual coverage "
-            f"(source lat range [{lat_vals.min():.3f}, {lat_vals.max():.3f}], "
-            f"lon range [{lon_vals.min():.3f}, {lon_vals.max():.3f}]). Try "
-            f"shrinking the region/patch slightly or check the source file's extent."
+            f"Resampling produced NaN values -- the target grid "
+            f"(lat [{lat_points.min():.3f}, {lat_points.max():.3f}], lon "
+            f"[{lon_points.min():.3f}, {lon_points.max():.3f}]) extends beyond the "
+            f"source file's actual coverage (lat [{lat_vals.min():.3f}, {lat_vals.max():.3f}], "
+            f"lon [{lon_vals.min():.3f}, {lon_vals.max():.3f}]). Shrink the region/patch "
+            f"or check the source file's extent."
         )
     return resampled
+
+
+def _resample_to_shape(da, region, shape):
+    n_lat, n_lon = shape
+    return _interp_to_points(da, np.linspace(region["lat_min"], region["lat_max"], n_lat),
+                             np.linspace(region["lon_min"], region["lon_max"], n_lon))
 
 
 def _resample_to_resolution(da, region, resolution_deg):
@@ -76,9 +86,46 @@ def _resample_to_resolution(da, region, resolution_deg):
     return _resample_to_shape(da, region, (n_lat, n_lon))
 
 
-def _patch_bounds(region, patch_extent_lat_deg, patch_extent_lon_deg, patch_i, patch_j):
-    lat_min = region["lat_min"] + patch_i * patch_extent_lat_deg
-    lon_min = region["lon_min"] + patch_j * patch_extent_lon_deg
+def _box_weights(src, edges):
+    """[n_cells, n_src] row-normalized 0/1 matrix: cell k averages the source
+    points whose centers fall in [edges[k], edges[k+1]). None if any cell is empty."""
+    w = ((src[None, :] >= edges[:-1, None]) & (src[None, :] < edges[1:, None])).astype(np.float64)
+    counts = w.sum(axis=1, keepdims=True)
+    if np.any(counts == 0):
+        return None
+    return w / counts
+
+
+def _area_mean_to_cells(da, region, shape):
+    """Coarse-grain to shape[0] x shape[1] equal cells tiling `region`, each the
+    MEAN of the source pixels inside it -- a real grid-box average, like a
+    coarse model's grid value. (Bilinear point sampling instead aliases noisy
+    fields like tp/w into single-pixel values.) Falls back to sampling at the
+    cell centers if the source is coarser than the cells."""
+    lat_edges = np.linspace(region["lat_min"], region["lat_max"], shape[0] + 1)
+    lon_edges = np.linspace(region["lon_min"], region["lon_max"], shape[1] + 1)
+    lat_c = 0.5 * (lat_edges[:-1] + lat_edges[1:])
+    lon_c = 0.5 * (lon_edges[:-1] + lon_edges[1:])
+    w_lat = _box_weights(da["latitude"].values, lat_edges)
+    w_lon = _box_weights(da["longitude"].values, lon_edges)
+    if w_lat is None or w_lon is None:
+        return _interp_to_points(da, lat_c, lon_c)
+    vals = w_lat @ np.asarray(da.transpose("latitude", "longitude").values, dtype=np.float64) @ w_lon.T
+    if np.any(np.isnan(vals)):
+        raise ValueError(f"Area-mean coarse-graining over {region} produced NaN -- source has gaps there.")
+    return xr.DataArray(vals.astype(np.float32), dims=("latitude", "longitude"),
+                        coords={"latitude": lat_c, "longitude": lon_c})
+
+
+def _cell_centers(lo, hi, n):
+    step = (hi - lo) / n
+    return lo + (np.arange(n) + 0.5) * step
+
+
+def _patch_bounds(region, patch_extent_lat_deg, patch_extent_lon_deg, patch_i, patch_j,
+                  offset_lat=0.0, offset_lon=0.0):
+    lat_min = region["lat_min"] + offset_lat + patch_i * patch_extent_lat_deg
+    lon_min = region["lon_min"] + offset_lon + patch_j * patch_extent_lon_deg
     return {
         "lat_min": lat_min, "lat_max": lat_min + patch_extent_lat_deg,
         "lon_min": lon_min, "lon_max": lon_min + patch_extent_lon_deg,
@@ -164,6 +211,14 @@ class ConfigurableDownscalingDataset(Dataset):
       (patch_extent_deg = coarse_shape[i] * coarse_resolution_deg) still
       yields exactly one patch, whose bounds extend past the named region
       -- that's inherent to the model's fixed receptive field, not a bug.
+
+      In patch mode: every field is first sorted to ascending lat/lon (row 0 =
+      south); each coarse input cell is the AREA MEAN of the source pixels
+      inside it; the fine target/static grid is the cell-centered
+      fine_shape grid at coarse_resolution_deg/upsample_factor spacing,
+      centered in the patch (see __init__ for why); and with
+      `patch.random_offset: true` (training configs only) the tiling is
+      shifted by a random offset on every draw.
     """
 
     def __init__(self, config, split="train"):
@@ -201,6 +256,31 @@ class ConfigurableDownscalingDataset(Dataset):
                 (self.region["lat_max"] - self.region["lat_min"]) // self._patch_extent_lat_deg))
             self._n_lon_patches = max(1, int(
                 (self.region["lon_max"] - self.region["lon_min"]) // self._patch_extent_lon_deg))
+            # Fine grid = the footprint the generators actually produce: the
+            # coarse grid upsampled by `upsample_factor` (PixelShuffle 4x4 = 16)
+            # and center-cropped to fine_shape. For 9 -> 144 -> 128 that is the
+            # inner 12 deg of a 13.5 deg patch, inset by half a coarse cell, at
+            # 1.5/16 = 0.09375 deg -- so output pixel m and target pixel m sit at
+            # the same lat/lon. (Spanning the full patch, as before, stretched the
+            # target 1.125x relative to what a convolution can map.)
+            self.upsample_factor = self.patch.get("upsample_factor", 16)
+            fine_res = self.coarse_resolution_deg / self.upsample_factor
+            self._fine_inset_lat = (self._patch_extent_lat_deg - self.fine_shape[0] * fine_res) / 2
+            self._fine_inset_lon = (self._patch_extent_lon_deg - self.fine_shape[1] * fine_res) / 2
+            if self._fine_inset_lat < 0 or self._fine_inset_lon < 0:
+                raise ValueError(
+                    f"fine_shape {self.fine_shape} at {fine_res:.4f} deg/pixel is wider than the "
+                    f"coarse patch ({self._patch_extent_lat_deg} x {self._patch_extent_lon_deg} deg) -- "
+                    f"check coarse_shape/fine_shape/upsample_factor.")
+            # Training-only augmentation: shift the whole tiling by a random
+            # offset (within the slack the region leaves) on every draw, so the
+            # model sees continuously varying patch positions and the strips a
+            # fixed tiling never reaches. Val/test leave this off (deterministic).
+            self.random_offset = bool(self.patch.get("random_offset", False))
+            self._slack_lat = max(0.0, (self.region["lat_max"] - self.region["lat_min"])
+                                  - self._n_lat_patches * self._patch_extent_lat_deg)
+            self._slack_lon = max(0.0, (self.region["lon_max"] - self.region["lon_min"])
+                                  - self._n_lon_patches * self._patch_extent_lon_deg)
 
         self.start_date = config.get("start_date")
         self.end_date = config.get("end_date")
@@ -211,6 +291,7 @@ class ConfigurableDownscalingDataset(Dataset):
                 )
 
         self._file_index = {}
+        self._static_cache = {}
         for spec in self.inputs_spec + [self.target_spec]:
             self._index_variable(spec)
 
@@ -271,36 +352,68 @@ class ConfigurableDownscalingDataset(Dataset):
             f"lead_hours={lead_hours}, member={member}, level={level}"
         )
 
-    def _patch_region(self, patch_i, patch_j):
+    def _patch_region(self, patch_i, patch_j, offset_lat=0.0, offset_lon=0.0):
+        """Bounds of the COARSE patch (the 9x9-cell footprint)."""
         if self.patch is None:
             return self.region
-        return _patch_bounds(self.region, self._patch_extent_lat_deg,
-                              self._patch_extent_lon_deg, patch_i, patch_j)
+        return _patch_bounds(self.region, self._patch_extent_lat_deg, self._patch_extent_lon_deg,
+                              patch_i, patch_j, offset_lat, offset_lon)
 
-    def _load_cropped(self, path, region, resolution_deg=None, shape=None, daily_agg="mean"):
-        ds = xr.open_dataset(path)
-        var_name = list(ds.data_vars)[0]
-        da_full = _standardize_dims(ds[var_name], daily_agg=daily_agg)
-        if shape is not None:
-            return _resample_to_shape(da_full, region, shape)
+    def _fine_points(self, region):
+        """Cell-center lat/lon of the fine (target/static) grid inside a coarse patch."""
+        lat = _cell_centers(region["lat_min"] + self._fine_inset_lat,
+                            region["lat_max"] - self._fine_inset_lat, self.fine_shape[0])
+        lon = _cell_centers(region["lon_min"] + self._fine_inset_lon,
+                            region["lon_max"] - self._fine_inset_lon, self.fine_shape[1])
+        return lat, lon
+
+    def _open_standardized(self, path, daily_agg="mean"):
+        if path in self._static_cache:
+            return self._static_cache[path]
+        with xr.open_dataset(path) as ds:
+            da = _standardize_dims(ds[list(ds.data_vars)[0]], daily_agg=daily_agg).load()
+        return _to_ascending(da)
+
+    def _load_cropped(self, path, region, resolution_deg=None, grid=None, daily_agg="mean"):
+        """grid: 'coarse' / 'fine' in patch mode, None for the legacy whole-region mode."""
+        da_full = self._open_standardized(path, daily_agg=daily_agg)
+        if grid == "coarse":
+            return _area_mean_to_cells(da_full, region, self.coarse_shape)
+        if grid == "fine":
+            return _interp_to_points(da_full, *self._fine_points(region))
         if resolution_deg is not None:
             return _resample_to_resolution(da_full, region, resolution_deg)
         return _crop_region(da_full, region)
+
+    def channel_index(self, name):
+        """Index of input variable `name` in dynamic_input (levels expand to several channels)."""
+        idx = 0
+        for spec in self.inputs_spec:
+            if spec["name"] == name:
+                return idx
+            idx += len(spec.get("levels", [None]))
+        return None
 
     def __len__(self):
         return len(self.samples)
 
     def __getitem__(self, idx):
         date_str, lead_hours, member, patch_i, patch_j = self.samples[idx]
-        region = self._patch_region(patch_i, patch_j)
+        offset_lat = offset_lon = 0.0
+        if self.patch is not None and self.random_offset:
+            # torch RNG (not numpy): DataLoader reseeds it per worker AND per epoch.
+            offset_lat = float(torch.rand(())) * self._slack_lat
+            offset_lon = float(torch.rand(())) * self._slack_lon
+        region = self._patch_region(patch_i, patch_j, offset_lat, offset_lon)
+        coarse_grid = "coarse" if self.patch is not None else None
+        fine_grid = "fine" if self.patch is not None else None
 
         channels = []
         for spec in self.inputs_spec:
             levels = spec.get("levels", [None])
             for level in levels:
                 path = self._resolve_path(spec["name"], date_str, lead_hours, member, level)
-                shape = self.coarse_shape if self.patch is not None else None
-                da = self._load_cropped(path, region, spec.get("resolution_deg"), shape,
+                da = self._load_cropped(path, region, spec.get("resolution_deg"), coarse_grid,
                                          daily_agg=spec.get("daily_aggregation", "mean"))
                 arr = da.values
                 scale = spec.get("scale")
@@ -310,9 +423,8 @@ class ConfigurableDownscalingDataset(Dataset):
                 channels.append(arr)
         dynamic_tensor = torch.from_numpy(np.stack(channels, axis=0)).float()
 
-        target_shape = self.fine_shape if self.patch is not None else None
         target_path = self._resolve_path(self.target_spec["name"], date_str, lead_hours, member, None)
-        target_da = self._load_cropped(target_path, region, self.target_spec.get("resolution_deg"), target_shape)
+        target_da = self._load_cropped(target_path, region, self.target_spec.get("resolution_deg"), fine_grid)
         target_arr = target_da.values
         target_scale = self.target_spec.get("scale")
         if target_scale is not None:
@@ -341,7 +453,9 @@ class ConfigurableDownscalingDataset(Dataset):
                     path = os.path.join(self.data_root, entry)
                     resolution_deg = None
                     norm_config = None
-                da = self._load_cropped(path, region, resolution_deg, target_shape)
+                if path not in self._static_cache:   # static: read the file once, not per sample
+                    self._static_cache[path] = self._open_standardized(path)
+                da = self._load_cropped(path, region, resolution_deg, fine_grid)
                 arr = da.values
                 if norm_config is not None:
                     arr = normalize(arr, norm_config)
@@ -356,5 +470,6 @@ class ConfigurableDownscalingDataset(Dataset):
             "lon": torch.from_numpy(ctx["lon"].copy()).float(),
             "meta": {"date": date_str, "lead_hours": lead_hours,
                      "member": member if member is not None else -1,
-                     "patch": (patch_i, patch_j) if self.patch is not None else None},
+                     "patch": (patch_i, patch_j) if self.patch is not None else None,
+                     "patch_bounds": (region["lat_min"], region["lat_max"], region["lon_min"], region["lon_max"])},
         }

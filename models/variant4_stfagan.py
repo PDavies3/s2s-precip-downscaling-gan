@@ -1,6 +1,8 @@
 import torch
 import torch.nn as nn
 
+from models.common import init_pixelshuffle_convs
+
 class SpatialAttentionGate(nn.Module):
     def __init__(self, F_g, F_l, F_int):
         super().__init__()
@@ -31,6 +33,7 @@ class STFAGenerator(nn.Module):
             nn.Conv2d(128, 64, kernel_size=3, padding=1), nn.PReLU(),
             nn.Conv2d(64, out_channels, kernel_size=1)
         )
+        init_pixelshuffle_convs(self)
         
     def forward(self, dynamic_in, static_in):
         x_low = self.feat_extract(dynamic_in)

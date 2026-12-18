@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+
+from models.common import upsample_coarse
 
 class Pix2PixGenerator(nn.Module):
     def __init__(self, in_channels, out_channels=1):
@@ -15,7 +16,8 @@ class Pix2PixGenerator(nn.Module):
         self.final = nn.ConvTranspose2d(128, out_channels, kernel_size=4, stride=2, padding=1)
         
     def forward(self, dynamic_in, static_in):
-        coarse_interp = F.interpolate(dynamic_in, size=(128, 128), mode='bilinear', align_corners=False)
+        # Aligned with the fine grid's footprint (see models/common.py::upsample_coarse).
+        coarse_interp = upsample_coarse(dynamic_in, static_in.shape[-2:])
         x = torch.cat([coarse_interp, static_in], dim=1)
         
         d1 = self.down1(x)

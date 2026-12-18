@@ -1,4 +1,6 @@
 extends: west_africa_template.yaml
-data_root: !env ${DOWNSCALING_DATA_ROOT}
 start_date: '2019-01-01'
-end_date: '2021-06-30'
+end_date: '2023-12-31'
+patch:
+  random_offset: true   # training-only augmentation: shift the patch tiling randomly each draw so the
+                        # whole region (incl. the strips fixed tiling never reaches) is seen

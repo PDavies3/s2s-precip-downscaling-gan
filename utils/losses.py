@@ -1,14 +1,36 @@
 import torch
 import torch.nn.functional as F
 
+from utils.normalisation import mm_to_target, target_to_mm_torch
+
 
 def rain_weighted_l1(pred, target, weight_factor=5.0, threshold=0.0):
     """L1 loss with extra weight on pixels where target is "rain" (target > threshold,
-    in whatever normalized space pred/target already live in). Plain L1 lets a model
-    minimize loss by staying close to the dominant dry background and barely engaging
-    with the rare wet pixels; this makes getting those pixels wrong cost more."""
+    in the normalized space pred/target live in -- build_extra_losses converts the
+    user's mm threshold). Plain L1 lets a model minimize loss by staying close to the
+    dominant dry background; this makes getting the wet pixels wrong cost more."""
     weights = torch.where(target > threshold, weight_factor, 1.0)
     return (weights * (pred - target).abs()).mean()
+
+
+def wet_dry_loss(pred, target, threshold=0.0, temperature=0.1):
+    """Rain OCCURRENCE loss: BCE between a soft wet/dry call on the prediction
+    (sigmoid((pred - threshold) / temperature)) and the target's wet/dry mask.
+    Directly rewards putting rain in the right PLACE, independent of amount --
+    L1 alone mixes occurrence and intensity into one blurry compromise."""
+    logits = (pred - threshold) / temperature
+    return F.binary_cross_entropy_with_logits(logits, (target > threshold).float())
+
+
+def mass_conservation_loss(pred, target, target_norm, max_mm):
+    """Rain AMOUNT loss in physical units: relative error of each sample's
+    patch-mean precipitation in mm/day, |mean(pred_mm) - mean(target_mm)| /
+    (mean(target_mm) + 1). Converting through expm1 (differentiably) means
+    overshooting in log space is penalized as the huge mm error it really is --
+    the old wet bias of 100s of mm/day was invisible to an L1 in log space."""
+    pred_mm = target_to_mm_torch(pred, target_norm, max_mm).mean(dim=(-2, -1))
+    target_mm = target_to_mm_torch(target, target_norm, max_mm).mean(dim=(-2, -1))
+    return ((pred_mm - target_mm).abs() / (target_mm + 1.0)).mean()
 
 
 def gradient_loss(pred, target):
@@ -48,20 +70,31 @@ def ssim_loss(pred, target, window_size=11, c1=0.01 ** 2, c2=0.03 ** 2):
 # Registry used by train.py's --losses CLI flag to build the active extra loss terms.
 LOSS_REGISTRY = {
     "rain_weighted": rain_weighted_l1,
+    "wet_dry": wet_dry_loss,
+    "mass": mass_conservation_loss,
     "gradient": gradient_loss,
     "ssim": ssim_loss,
 }
 
 
-def build_extra_losses(names, args):
+def build_extra_losses(names, args, target_norm, max_mm):
     """--losses names -> [(name, weight, fn), ...] with each fn already bound to its
-    CLI-configured hyperparameters (so generator_step only needs to call fn(pred, target))."""
+    CLI-configured hyperparameters and the target's normalisation (so generator_step
+    only needs to call fn(pred, target)). Rain thresholds are given in mm/day and
+    converted to normalized space here."""
+    rain_z = mm_to_target(args.rain_threshold_mm, target_norm)
     extra = []
     for name in names:
         if name == "rain_weighted":
             fn = lambda pred, target: rain_weighted_l1(
-                pred, target, weight_factor=args.rain_weight_factor, threshold=args.rain_weight_threshold)
+                pred, target, weight_factor=args.rain_weight_factor, threshold=rain_z)
             extra.append((name, args.rain_weight_loss_weight, fn))
+        elif name == "wet_dry":
+            fn = lambda pred, target: wet_dry_loss(pred, target, threshold=rain_z)
+            extra.append((name, args.wet_dry_loss_weight, fn))
+        elif name == "mass":
+            fn = lambda pred, target: mass_conservation_loss(pred, target, target_norm, max_mm)
+            extra.append((name, args.mass_loss_weight, fn))
         elif name == "gradient":
             extra.append((name, args.gradient_loss_weight, gradient_loss))
         elif name == "ssim":

@@ -116,7 +116,7 @@ def main():
         plot_full_comparison(
             era5_mm, pred_mm, target_mm, lat, lon, out_path,
             title=f"{row['date']} ({row['season']}) -- rain coverage "
-                  f"{float(row['rain_coverage_frac']):.0%} of patch, MAE={float(row['mae_mm']):.2f} mm",
+                  f"{float(row['rain_coverage_frac']):.0%} of patch, MAE={float(row['mae_mm']):.2f} mm/day",
         )
         print(f">> Saved event plot: {out_path}")
 

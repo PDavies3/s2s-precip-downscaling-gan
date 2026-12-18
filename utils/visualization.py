@@ -35,7 +35,7 @@ def _render_panel(fig, ax, data, lat, lon, extent, panel_title, cmap, vmin, vmax
     # colorbar's extend arrow makes that clipping visible instead of silently hiding it.
     extend = "both" if cmap == "RdBu_r" else "max"
     cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, extend=extend)
-    cbar.set_label("mm")
+    cbar.set_label("mm/day")
 
 
 def _save(fig, save_path, top):
