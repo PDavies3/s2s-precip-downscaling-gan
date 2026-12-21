@@ -30,7 +30,7 @@ CRITERION_PIXEL = nn.L1Loss()
 
 
 def default_num_workers():
-    return min(4, os.cpu_count() or 1)
+    return min(3, os.cpu_count() or 1)
 
 
 def get_config_dataloader(config_path, batch_size, region_override=None, shuffle=True, num_workers=None):

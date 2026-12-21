@@ -311,7 +311,7 @@ uv run train.py --config configs/west_africa_train.yaml --val_config configs/wes
     --save_best_only --plot_every 1
 ```
 
-`--num_workers N` (default `min(4, CPU count)`) sets how many DataLoader processes
+`--num_workers N` (default `min(3, CPU count)`) sets how many DataLoader processes
 read the NetCDF files; raise it (e.g. 8) if the GPU sits waiting on data, lower it
 if RAM runs out.
 
