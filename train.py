@@ -29,14 +29,23 @@ CRITERION_GAN = nn.BCEWithLogitsLoss()
 CRITERION_PIXEL = nn.L1Loss()
 
 
-def get_config_dataloader(config_path, batch_size, region_override=None, shuffle=True):
+def default_num_workers():
+    return min(4, os.cpu_count() or 1)
+
+
+def get_config_dataloader(config_path, batch_size, region_override=None, shuffle=True, num_workers=None):
     config = load_config(config_path)
     if region_override is not None:
         print(f">> --region override: using '{region_override}' instead of the config's region")
         config["region"] = region_override
     dataset = ConfigurableDownscalingDataset(config)
+    if num_workers is None:
+        num_workers = default_num_workers()
+    # persistent_workers: keep the loader processes alive between epochs instead of
+    # re-spawning them each epoch (slow on Windows, where workers start from scratch).
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=shuffle,
-                         num_workers=min(2, os.cpu_count() or 1),
+                         num_workers=num_workers,
+                         persistent_workers=num_workers > 0,
                          pin_memory=torch.cuda.is_available())
     return config, dataset, loader
 
@@ -216,7 +225,7 @@ def train(args):
         return
 
     train_config, train_dataset, train_loader = get_config_dataloader(
-        args.config, args.batch_size, region_override=args.region)
+        args.config, args.batch_size, region_override=args.region, num_workers=args.num_workers)
     target_norm = train_dataset.target_spec["normalisation"]
     max_mm = target_max_mm(train_dataset.target_spec)
     # Saved into every checkpoint, so inference can verify it denormalizes with the
@@ -233,7 +242,8 @@ def train(args):
     val_loader = None
     if args.val_config:
         _, val_dataset, val_loader = get_config_dataloader(
-            args.val_config, args.batch_size, region_override=args.region, shuffle=False
+            args.val_config, args.batch_size, region_override=args.region, shuffle=False,
+            num_workers=args.num_workers,
         )
         print(f">> {len(val_dataset)} validation samples")
 
@@ -267,7 +277,10 @@ def train(args):
         n_batches = 0
 
         epoch_tag = "(warmup)" if not use_adversarial else ""
-        progress = tqdm(train_loader, desc=f"Epoch [{epoch+1}/{args.epochs}] {epoch_tag}".strip(), leave=False)
+        # One bar per epoch, updated in place: fixed width (so it never wraps onto a new
+        # line in a narrow terminal), throttled refresh, and kept on screen when done.
+        progress = tqdm(train_loader, desc=f"Epoch [{epoch+1}/{args.epochs}] {epoch_tag}".strip(),
+                        leave=True, ncols=110, mininterval=1.0)
         for batch in progress:
             dynamics = batch["dynamic_input"].to(device, non_blocking=True)
             statics = batch["static_input"].to(device, non_blocking=True)
@@ -290,10 +303,11 @@ def train(args):
             for name in sum_extra:
                 sum_extra[name] += losses[name]
             n_batches += 1
-            postfix = {"D": f"{sum_loss_D/n_batches:.4f}", "G_adv": f"{sum_loss_G_adv/n_batches:.4f}",
-                       "G_pix": f"{sum_loss_G_pixel/n_batches:.4f}"}
-            postfix.update({name: f"{total/n_batches:.4f}" for name, total in sum_extra.items()})
-            progress.set_postfix(**postfix)
+            # Compact postfix (the full per-term breakdown is printed once at epoch end).
+            postfix = f"G_pix={sum_loss_G_pixel/n_batches:.3f}"
+            if use_adversarial:
+                postfix = f"D={sum_loss_D/n_batches:.3f} G_adv={sum_loss_G_adv/n_batches:.3f} " + postfix
+            progress.set_postfix_str(postfix, refresh=False)
 
         n = max(n_batches, 1)
         tag = "(warmup, no adversarial) " if not use_adversarial else ""
@@ -406,6 +420,9 @@ def main():
                               "amount and placement; 'mae' alone favours smooth, dry predictions.")
     parser.add_argument("--patience", type=int, default=15,
                          help="Stop after this many epochs without validation improvement (0 = never)")
+    parser.add_argument("--num_workers", type=int, default=default_num_workers(),
+                         help="DataLoader worker processes reading the NetCDF files. Raise it "
+                              "(e.g. 8) if the GPU is waiting on data; lower it if RAM runs out.")
     parser.add_argument("--checkpoint_dir", type=str, default="./checkpoints")
     parser.add_argument("--checkpoint_every", type=int, default=5)
     parser.add_argument("--save_best_only", action="store_true",

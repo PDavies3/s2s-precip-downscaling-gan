@@ -311,6 +311,10 @@ uv run train.py --config configs/west_africa_train.yaml --val_config configs/wes
     --save_best_only --plot_every 1
 ```
 
+`--num_workers N` (default `min(4, CPU count)`) sets how many DataLoader processes
+read the NetCDF files; raise it (e.g. 8) if the GPU sits waiting on data, lower it
+if RAM runs out.
+
 `--save_best_only` drops the periodic `--checkpoint_every` snapshots and
 keeps only `variant{N}_best.pt`. `--plot_every 1` checks every epoch, but
 (per "Model design notes" above) only actually renders a plot when the best
