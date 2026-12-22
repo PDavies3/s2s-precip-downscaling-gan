@@ -180,7 +180,11 @@ def _save_checkpoint(path, netG, netD, variant, epoch, extra=None):
     }
     if extra:
         payload.update(extra)
-    torch.save(payload, path)
+    # Write to a temp file and rename, so a crash / power cut mid-save never leaves a
+    # truncated checkpoint in place of the previous good one.
+    tmp_path = path + ".tmp"
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
 
 
 def train(args):
@@ -249,12 +253,6 @@ def train(args):
 
     netG, netD = get_models(args.variant, dynamic_channels, static_channels, device)
 
-    if args.resume_from:
-        print(f">> Resuming generator weights from {args.resume_from}")
-        ckpt = torch.load(args.resume_from, map_location=device, weights_only=False)
-        netG.load_state_dict(ckpt["generator_state_dict"])
-        print(f"   Resumed successfully from epoch {ckpt.get('epoch', '?')} of the source run.")
-
     optimizer_G = torch.optim.Adam(netG.parameters(), lr=args.lr, betas=(0.5, 0.999))
     optimizer_D = torch.optim.Adam(netD.parameters(), lr=args.lr, betas=(0.5, 0.999))
 
@@ -262,12 +260,45 @@ def train(args):
     best_epoch = None
     epochs_since_best = 0
     last_plotted_epoch = None
+    start_epoch = 0
     best_path = os.path.join(args.checkpoint_dir, f"variant{args.variant}_best.pt")
+    last_path = os.path.join(args.checkpoint_dir, f"variant{args.variant}_last.pt")
+
+    if args.resume_from:
+        ckpt = torch.load(args.resume_from, map_location=device, weights_only=False)
+        if ckpt.get("variant", args.variant) != args.variant:
+            raise SystemExit(f"--resume_from {args.resume_from} is a variant {ckpt['variant']} checkpoint, "
+                             f"but --variant {args.variant} was given.")
+        netG.load_state_dict(ckpt["generator_state_dict"])
+        if "discriminator_state_dict" in ckpt:
+            netD.load_state_dict(ckpt["discriminator_state_dict"])
+        start_epoch = int(ckpt.get("epoch", 0))
+        state = ckpt.get("training_state")
+        if state is not None:
+            # A *_last.pt checkpoint: restore everything, continue exactly where it stopped.
+            optimizer_G.load_state_dict(state["optimizer_G"])
+            optimizer_D.load_state_dict(state["optimizer_D"])
+            best_score = state["best_score"]
+            best_epoch = state["best_epoch"]
+            epochs_since_best = state["epochs_since_best"]
+            last_plotted_epoch = state["last_plotted_epoch"]
+            print(f">> Resuming from {args.resume_from}: epoch {start_epoch} done "
+                  f"(full state: weights, optimizers, best score {best_score:.4f} at epoch {best_epoch})")
+        else:
+            # A *_best.pt (or older) checkpoint: weights only; optimizers restart.
+            if "val_score" in ckpt and ckpt.get("select_metric", args.select_metric) == args.select_metric:
+                best_score = ckpt["val_score"]
+                best_epoch = start_epoch
+            print(f">> Resuming from {args.resume_from}: epoch {start_epoch} done "
+                  f"(weights only -- optimizer state starts fresh)")
+        if start_epoch >= args.epochs:
+            print(f">> Nothing to do: checkpoint is already at epoch {start_epoch} of --epochs {args.epochs}.")
+            return
     plot_dir = args.plot_dir or os.path.join(args.checkpoint_dir, "plots")
     plot_sample_idx = _find_sample_index_for_region(val_dataset, args.plot_region) if val_loader is not None else None
     extra_losses = build_extra_losses(args.losses, args, target_norm, max_mm)
 
-    for epoch in range(args.epochs):
+    for epoch in range(start_epoch, args.epochs):
         use_adversarial = epoch >= args.warmup_epochs
         netG.train()
         netD.train()
@@ -374,6 +405,20 @@ def train(args):
             _save_checkpoint(ckpt_path, netG, netD, args.variant, epoch + 1, extra=norm_record)
             print(f">> Checkpoint saved to {ckpt_path}")
 
+        # Always keep the latest full training state (overwritten each epoch), so an
+        # interrupted run continues with --resume_from <checkpoint_dir>/variant{N}_last.pt.
+        _save_checkpoint(last_path, netG, netD, args.variant, epoch + 1, extra={
+            **norm_record,
+            "training_state": {
+                "optimizer_G": optimizer_G.state_dict(),
+                "optimizer_D": optimizer_D.state_dict(),
+                "best_score": best_score,
+                "best_epoch": best_epoch,
+                "epochs_since_best": epochs_since_best,
+                "last_plotted_epoch": last_plotted_epoch,
+            },
+        })
+
         if val_loader is not None and args.patience > 0 and epochs_since_best >= args.patience:
             print(f">> Early stopping: no validation improvement for {args.patience} epochs "
                   f"(best epoch {best_epoch}, score {best_score:.4f}).")
@@ -439,7 +484,7 @@ def main():
                               "validation patch the diagnostic plot uses -- matters when "
                               "training on a wider multi-patch region (e.g. west_africa), "
                               "where the first patch may not be this one.")
-    parser.add_argument("--resume_from", type=str, default=None, help="Path to a checkpoint to resume generator weights from")
+    parser.add_argument("--resume_from", type=str, default=None, help="Continue an interrupted run from a checkpoint: variant{N}_last.pt restores the full state (weights, optimizers, epoch, best score); variant{N}_best.pt restores weights and epoch only.")
     parser.add_argument("--dry_run", action="store_true", help="Train on synthetic data -- no real config/files needed")
     parser.add_argument("--dry_run_steps", type=int, default=3)
     args = parser.parse_args()

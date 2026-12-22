@@ -387,8 +387,16 @@ Each writes best/periodic checkpoints to `./checkpoints/variant{1,2,3,4}_*.pt`
 (override with `--checkpoint_dir`, only available via the underlying
 `uv run train.py --config configs/west_africa_train.yaml --val_config
 configs/west_africa_val.yaml --variant N ...` if you need a flag the
-Makefile targets don't expose). Resume an interrupted run with
-`--resume_from <checkpoint.pt>`.
+Makefile targets don't expose).
+
+**Resuming an interrupted run.** Every epoch also overwrites
+`variant{N}_last.pt` with the full training state (generator, discriminator,
+both optimizers, epoch, best score, early-stopping counter). Rerun the *same*
+command with `--resume_from checkpoints/variant{N}_last.pt` and training
+continues from the next epoch. `--resume_from` also accepts a `_best.pt`
+(weights and epoch only; the optimizers restart). Checkpoints are written to a
+temp file and then renamed, so a power cut mid-save leaves the previous one
+intact.
 
 **Note on cost:** on this (CPU-only) machine, one epoch of `ghana` (half of
 `west_africa`'s sample count) measured 4.5 min (variant 2) up to 72 min
